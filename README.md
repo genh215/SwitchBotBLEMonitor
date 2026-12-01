@@ -1,11 +1,11 @@
-# switchbot-ble-monitor
+# SwitchBot BLE Monitor
 
 A lightweight real-time GUI monitor for SwitchBot BLE temperature, humidity, and CO2 sensors.
 
 ## Features
 
 - Real-time monitoring
-- CSV log export (every 15 min)
+- Optional CSV logging (every 15 min)
 - No cloud access
 - No pairing required
 - Direct BLE advertisement scanning
