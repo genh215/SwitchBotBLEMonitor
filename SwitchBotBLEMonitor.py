@@ -23,6 +23,8 @@ except ImportError:
     AdvertisementData = Any  # type: ignore[assignment]
 
 
+APP_VERSION = "0.1.0"
+
 SWITCHBOT_COMPANY_IDS = (0x0969, 0x02E5, 0x0059)
 
 SERVICE_UUIDS = (
@@ -80,13 +82,6 @@ def _strip_service_uuid_prefix(data: bytes) -> bytes:
     return data
 
 
-def _strip_company_prefix(company_id: int, data: bytes) -> bytes:
-    prefix = company_id.to_bytes(2, "little", signed=False)
-    if len(data) >= 2 and data[:2] == prefix:
-        return data[2:]
-    return data
-
-
 def _decode_temp_humidity(
     temp_frac_byte: int,
     temp_int_sign_byte: int,
@@ -124,10 +119,8 @@ def _get_switchbot_mfr_payload(
 ) -> Optional[bytes]:
     for company_id in SWITCHBOT_COMPANY_IDS:
         if company_id in manufacturer_data:
-            payload = _strip_company_prefix(
-                company_id,
-                bytes(manufacturer_data[company_id]),
-            )
+            # Bleak already separates the company ID from the payload.
+            payload = bytes(manufacturer_data[company_id])
             if payload:
                 return payload
     return None
@@ -209,16 +202,19 @@ def decode_switchbot_meter(
 class SwitchBotBleMonitorApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("SwitchBot BLE Monitor")
+        self.root.title(f"SwitchBot BLE Monitor v{APP_VERSION}")
         self.root.geometry("590x300")
         self.root.minsize(580, 280)
         self.root.resizable(False, False)
 
-        self.q: queue.Queue[object] = queue.Queue()
+        self.q: queue.Queue[tuple[str, str]] = queue.Queue()
         self.stop_event = threading.Event()
         self.scan_thread: Optional[threading.Thread] = None
         self.status_var = tk.StringVar(value="Idle")
+        self.log_enabled_var = tk.BooleanVar(value=False)
         self.latest_readings: dict[str, SensorReading] = {}
+        self._pending_readings: dict[str, SensorReading] = {}
+        self._pending_lock = threading.Lock()
         self._log_after_id: Optional[str] = None
         self._logging = False
         self.log_path = Path(__file__).resolve().parent / "log.csv"
@@ -246,7 +242,16 @@ class SwitchBotBleMonitorApp:
         )
         self.stop_button.pack(side="left", padx=(8, 14))
 
-        ttk.Label(top, textvariable=self.status_var).pack(side="left")
+        self.log_checkbox = ttk.Checkbutton(
+            top,
+            text="Log to CSV",
+            variable=self.log_enabled_var,
+            onvalue=True,
+            offvalue=False,
+        )
+        self.log_checkbox.pack(side="left")
+
+        ttk.Label(top, textvariable=self.status_var).pack(side="left", padx=(14, 0))
 
         table_frame = ttk.Frame(self.root, padding=(8, 0, 8, 8))
         table_frame.pack(fill="both", expand=True)
@@ -324,11 +329,16 @@ class SwitchBotBleMonitorApp:
 
         self.stop_event.clear()
         self.latest_readings.clear()
+        with self._pending_lock:
+            self._pending_readings.clear()
         for item_id in self.tree.get_children(""):
             self.tree.delete(item_id)
 
-        if not self._start_logging():
-            return
+        if self.log_enabled_var.get():
+            if not self._start_logging():
+                return
+        else:
+            self._stop_logging()
 
         self.scan_thread = threading.Thread(
             target=self._scanner_thread_main,
@@ -338,6 +348,7 @@ class SwitchBotBleMonitorApp:
 
         self.start_button.config(state="disabled")
         self.stop_button.config(state="normal")
+        self.log_checkbox.config(state="disabled")
         self.status_var.set("Starting...")
 
     def stop_scan(self) -> None:
@@ -408,7 +419,7 @@ class SwitchBotBleMonitorApp:
             )
 
             if reading is not None:
-                self.q.put(reading)
+                self._queue_reading(reading)
 
         scanner = BleakScanner(callback, scanning_mode="active")
 
@@ -422,14 +433,25 @@ class SwitchBotBleMonitorApp:
             await scanner.stop()
             self.q.put(("status", "Stopped"))
 
+    def _queue_reading(self, reading: SensorReading) -> None:
+        row_id = reading.ble_address or reading.mac_address or reading.key
+        with self._pending_lock:
+            self._pending_readings[row_id] = reading
+
+    def _process_pending_readings(self) -> None:
+        with self._pending_lock:
+            pending = self._pending_readings
+            self._pending_readings = {}
+
+        for reading in pending.values():
+            self._update_reading(reading)
+
     def _poll_queue(self) -> None:
+        self._process_pending_readings()
+
         try:
             while True:
                 item = self.q.get_nowait()
-
-                if isinstance(item, SensorReading):
-                    self._update_reading(item)
-                    continue
 
                 if isinstance(item, tuple) and len(item) == 2:
                     kind, value = item
@@ -440,6 +462,7 @@ class SwitchBotBleMonitorApp:
                         if str(value) == "Stopped":
                             self.start_button.config(state="normal")
                             self.stop_button.config(state="disabled")
+                            self.log_checkbox.config(state="normal")
 
                     elif kind == "error":
                         self._stop_logging()
@@ -447,6 +470,7 @@ class SwitchBotBleMonitorApp:
                         messagebox.showerror("BLE Scan Error", str(value))
                         self.start_button.config(state="normal")
                         self.stop_button.config(state="disabled")
+                        self.log_checkbox.config(state="normal")
 
         except queue.Empty:
             pass
@@ -456,7 +480,7 @@ class SwitchBotBleMonitorApp:
     def _update_reading(self, r: SensorReading) -> None:
         display_mac = r.mac_address or r.ble_address or r.key
         row_id = r.ble_address or r.mac_address or r.key
-        self.latest_readings[r.key] = r
+        self.latest_readings[row_id] = r
 
         last_seen = datetime.fromtimestamp(r.seen_at).strftime("%H:%M:%S")
         temp = "" if r.temperature_c is None else f"{r.temperature_c:.1f}"
@@ -515,6 +539,7 @@ class SwitchBotBleMonitorApp:
         if not self._logging:
             return
 
+        self._process_pending_readings()
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         stale_before = time.time() - LOG_INTERVAL_SECONDS
 
